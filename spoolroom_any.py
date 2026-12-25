@@ -6,7 +6,7 @@
 # name = "Spoolroom"
 # description = "Your Spoolroom spools in OrcaSlicer: after every slice, see whether each filament's spool has enough left."
 # author = "Ironstone Foundry"
-# version = "0.22.0"
+# version = "0.23.2"
 # ///
 """Spoolroom for OrcaSlicer 2.5.
 
@@ -54,7 +54,7 @@ import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 
-PLUGIN_VERSION = "0.22.0"
+PLUGIN_VERSION = "0.23.2"
 BASE_URL = os.environ.get("SPOOLROOM_URL", "https://spoolroom.app").rstrip("/")
 STATE_FILE = "spoolroom.json"
 HTTP_TIMEOUT_S = 15
@@ -328,6 +328,7 @@ def color_distance(a: Any, b: Any) -> Optional[float]:
 # shelf never makes the store start over.
 KEPT_MAX = 100_000
 _FAMILIES: dict = {}
+_MATERIAL_KEYS: dict = {}
 
 
 def _kept(store: dict, key: Any, work: Callable) -> Any:
@@ -354,6 +355,76 @@ def match_band(delta_e: float) -> str:
     return "far"
 
 
+# Two more of the app's limits. The farthest delta E at which a shared color
+# family alone may put a spool forward: sky blue and navy are both Blue and 67
+# apart.
+FAMILY_ALONE_MAX_DELTA_E = 25.0
+# A color picks a spool, or a printer's slot, only when nothing else is within
+# this much of it; nearer, the two are a coin flip and the member is asked.
+COLOR_MATCH_AMBIGUITY_DELTA_E = 3.0
+
+
+def _oklch(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
+    """OKLCH (Björn Ottosson's OKLab in polar form): lightness 0 to 1, chroma
+    from 0, hue in degrees. An equal step looks about equally big anywhere."""
+    r, g, b = (_linear(c) for c in rgb)
+    long = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b) ** (1 / 3)
+    mid = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b) ** (1 / 3)
+    short = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b) ** (1 / 3)
+    red_green = 1.9779984951 * long - 2.428592205 * mid + 0.4505937099 * short
+    yellow_blue = 0.0259040371 * long + 0.7827717662 * mid - 0.808675766 * short
+    return (
+        0.2104542553 * long + 0.793617785 * mid - 0.0040720468 * short,
+        math.hypot(red_green, yellow_blue),
+        (math.atan2(yellow_blue, red_green) / _RAD + 360) % 360,
+    )
+
+
+def color_family(value: Any) -> Optional[str]:
+    """The family a person would name one color by ("Blue", "Grey"), the app's
+    borders ported line for line; None when it is no color. Only for comparing
+    here: the app's families are never shown or stored by the plugin."""
+    rgb = _hex_rgb(value)
+    if rgb is None:
+        return None
+    l, c, h = _oklch(rgb)
+    # Too dark for a tint to show.
+    if l < 0.18:
+        return "Black"
+    # Neutrals: too little chroma to have a hue. Pale warm colors get more room.
+    warm = 50 <= h < 115
+    dark = l < 0.34
+    if c < (0.025 if dark else 0.03 if l < 0.85 else 0.045 if warm else 0.025):
+        if dark:
+            return "Black"
+        return "White" if l >= (0.8 if warm and c >= 0.01 else 0.88) else "Grey"
+    # Brown is a muted or a dark orange.
+    if 10 <= h < 35 and c < 0.07 and l < 0.65:
+        return "Brown"
+    if 35 <= h < 100:
+        muted = c < (0.08 if h < 65 and l >= 0.8 else 0.1) and l < (0.72 if h < 45 else 0.85)
+        if muted or (c < 0.15 and l < 0.65) or l < 0.5:
+            return "Brown"
+    # Red, and its light side pink.
+    if h >= 345 or h < (45 if c < 0.1 else 35):
+        if l >= (0.72 if 15 <= h < 45 else 0.54):
+            return "Pink"
+        return "Purple" if 345 <= h < 355 else "Red"
+    if h < 75:
+        return "Orange"
+    # A bright yellow may lean green, a dark one is olive.
+    if h < (118 if l >= 0.9 else 111 if l >= 0.7 else 100):
+        return "Yellow"
+    if h < 185:
+        return "Green"
+    if h < 212:
+        return "Cyan"
+    # Navy leans further toward purple than a lighter blue does.
+    if h < (288 if dark else 282):
+        return "Blue"
+    return "Pink" if h >= 325 and l >= 0.62 else "Purple"
+
+
 def spool_color(spool: dict) -> Any:
     """The color to match against: the colorimeter-measured one when the
     spool's product has one (`measuredHex`, Spoolroom 2026-11-21), else the
@@ -361,32 +432,111 @@ def spool_color(spool: dict) -> Any:
     return spool.get("measuredHex") or spool.get("colorHex")
 
 
+_LISTED_HEX = re.compile(r"(?<![0-9a-f])[0-9a-f]{6}(?![0-9a-f])", re.I)
+
+
+def color_key(spool: dict) -> tuple[str, str]:
+    """(its color, its list of colors when it is multicolor): what decides how
+    a spool compares, so spools of one color are worked out once."""
+    return (str(spool_color(spool) or ""), str(spool.get("multiColorHexes") or ""))
+
+
+def read_color(color: Any, several: str = "") -> tuple[list, Optional[str]]:
+    """(every color as CIELAB, its family). A multicolor spool has no family."""
+    labs = [hex_to_lab(c) for c in _LISTED_HEX.findall(several) or [color]]
+    return [lab for lab in labs if lab is not None], None if several else color_family(color)
+
+
+def compare_read(asked: tuple, roll: tuple) -> tuple[float, Optional[str]]:
+    """(delta E to the roll's nearest color, the family both share) of two
+    colors from read_color. Infinity when either has no color; no family when
+    they differ, or when either is multicolor or unknown."""
+    delta_e = min((ciede2000(a, b) for a in asked[0] for b in roll[0]), default=math.inf)
+    return delta_e, asked[1] if asked[1] == roll[1] else None
+
+
+def compare_colors(asked: Any, spool: dict) -> tuple[float, Optional[str]]:
+    """The color a slicer or a printer names, beside a spool's (compare_read)."""
+    return compare_read(read_color(asked), read_color(*color_key(spool)))
+
+
+def family_may_place(delta_e: float, family: Optional[str]) -> bool:
+    """Whether the shared family alone is reason enough to put a spool forward.
+    The caller still has to know that no other spool fits."""
+    return family is not None and delta_e <= FAMILY_ALONE_MAX_DELTA_E
+
+
+def color_tier(delta_e: float, family: Optional[str]) -> int:
+    """0 is listed before 1, nearest first within each: a spool of the same
+    family goes before any other, and so does a "close" one across a family's
+    border, since the borders are lines."""
+    return 0 if family is not None or match_band(delta_e) in ("match", "close") else 1
+
+
+@dataclass(frozen=True)
+class Suggestion:
+    """What a filament's color says about the shelf. `basis`: "near" (within
+    the similar band), "family" (further off, but the only product of that
+    color family), "tied" (two products or more fit: ask) or "none"."""
+
+    spool_id: Optional[int]
+    basis: str
+
+
 def suggest_spool(
-    slot_color: Any, slot_material: Any, spools: list[dict], distance: Callable = color_distance
-) -> Optional[int]:
-    """The spool that most likely feeds this slot: the same material family
-    (a "PLA" preset takes PLA+, PLA HF or Matte PLA rolls), then the nearest
-    color (CIEDE2000), then the one with the most left. None when no spool
-    of that family is in use or the nearest is "far": a guess worth making
-    is "similar" or better, never "the only PLA". A suggestion only: the tab
-    offers it and the member accepts it; it is never used on its own.
-    `distance` answers color_distance (Shelf keeps the answers)."""
-    family = material_family(slot_material)
-    candidates = [
-        s for s in spools if in_use(s) and (not family or material_family(s.get("material")) == family)
-    ]
-    if not candidates:
-        return None
+    slot_color: Any, slot_material: Any, spools: list[dict], compare: Callable = compare_colors
+) -> Suggestion:
+    """The spool that most likely feeds this slot, by the app's rule for a
+    slicer file's color, over spools of the slot's material family:
 
-    def rank(spool: dict) -> tuple[float, float]:
-        dist = distance(slot_color, spool_color(spool))
-        return (dist if dist is not None else 1e9, -float(spool.get("remainingG") or 0))
+    1. "near": the product of the nearest color within the "similar" band,
+       first among rolls of the very material named (PLA for "PLA"); when that
+       places nothing, among the whole family (PLA+, PLA HF, Matte PLA too).
+    2. "family": with none that near, the only product of the color's family,
+       within FAMILY_ALONE_MAX_DELTA_E. The whole material family counts here:
+       a PLA+ of that color is as much a rival as a PLA.
 
-    best = min(candidates, key=rank)
-    dist = distance(slot_color, spool_color(best))
-    if dist is None or match_band(dist) == "far":
-        return None
-    return int(best["id"])
+    Never one when another product is as good an answer, never a multicolor
+    spool by its color, never "the only PLA". Of the product's rolls, the one
+    with the most left. `spools` is the whole shelf: what makes the pick safe
+    is that nothing else fits. A suggestion only: the tab offers it and the
+    member accepts it; it is never used on its own. `compare` answers
+    compare_colors (Shelf keeps the answers)."""
+    material, named = material_family(slot_material), material_key(slot_material)
+    scored, exact = [], []
+    for spool in spools:
+        if not in_use(spool) or spool.get("multiColorHexes"):
+            continue
+        if material and material_family(spool.get("material")) != material:
+            continue
+        delta_e, family = compare(slot_color, spool)
+        if delta_e == math.inf:
+            continue
+        # With no product id, each roll is its own product.
+        product = spool.get("filamentId") or ("roll", spool["id"])
+        entry = (delta_e, -float(spool.get("remainingG") or 0), product, family, int(spool["id"]))
+        scored.append(entry)
+        if named and material_key(spool.get("material")) == named:
+            exact.append(entry)
+
+    def rivaled(best: tuple, rolls: list) -> bool:
+        return any(r[2] != best[2] and r[0] - best[0] < COLOR_MATCH_AMBIGUITY_DELTA_E for r in rolls)
+
+    for rolls in (exact, scored):
+        best = min(rolls, key=lambda r: r[:2], default=None)
+        if best is not None and match_band(best[0]) != "far" and not rivaled(best, rolls):
+            return Suggestion(best[4], "near")
+    if any(match_band(r[0]) != "far" for r in scored):
+        return Suggestion(None, "tied")
+    fits = [r for r in scored if r[3] is not None]
+    best = min(fits, key=lambda r: r[:2], default=None)
+    if best is None or not family_may_place(best[0], best[3]):
+        return Suggestion(None, "none")
+    # Any other product of the family leaves it unsaid which was meant, however
+    # far off: sky blue and navy are both "blue".
+    if any(r[2] != best[2] for r in fits) or rivaled(best, scored):
+        return Suggestion(None, "tied")
+    return Suggestion(best[4], "family")
 
 
 @dataclass
@@ -486,6 +636,16 @@ def _material_family(value: str) -> str:
         if rule.search(cleaned):
             return family
     return cleaned
+
+
+def material_key(value: Any) -> str:
+    """One material's name whatever its case and separators, the app's
+    materialKey: "pla +" is "PLA+", and not "PLA". "" for no material."""
+    return _kept(_MATERIAL_KEYS, str(value or ""), _material_key)
+
+
+def _material_key(value: str) -> str:
+    return "".join(c for c in value.upper() if c.isalnum() or c == "+")
 
 
 def material_mismatch(slot_material: Any, spool_material: Any) -> Optional[str]:
@@ -772,8 +932,8 @@ def slice_banner(verdicts: list[SlotVerdict]) -> tuple[str, str]:
 
 
 # The order a spool picker lists rolls in: the ones loaded in the linked
-# printer, then rolls of the filament's material family, then the rest; the
-# nearest color first within each group.
+# printer, then rolls of the filament's material family, then the rest; the same
+# color family first within each group, nearest first.
 PICKER_GROUPS = ("printer", "material", "other")
 
 
@@ -786,19 +946,21 @@ def order_spools(
     """[(group, [spool ids])] for a picker, empty groups left out:
     "printer" (loaded in the linked Spoolroom printer, `in_printer` ids),
     "material" (the same family as `material`: "PLA" takes PLA+ and PLA HF),
-    "other". Within a group the nearest color to `color` first (CIEDE2000),
-    then the most grams left; with no color, by name. Only spools in use."""
+    "other". Within a group the color family of `color` first (color_tier),
+    the nearest color first (CIEDE2000), then the most grams left; with no
+    color, by name. Only spools in use."""
     return group_spools(rank_spools(spools, color), material, in_printer)
 
 
-def rank_spools(spools: list[dict], color: Any = None, distance: Callable = color_distance) -> list[dict]:
+def rank_spools(spools: list[dict], color: Any = None, compare: Callable = compare_colors) -> list[dict]:
     """The spools in use, in the order every group of a picker lists them."""
 
     def rank(spool: dict) -> tuple:
-        dist = distance(color, spool_color(spool)) if color else None
+        delta_e, family = compare(color, spool) if color else (math.inf, None)
         return (
-            dist if dist is not None else 1e9,
-            -float(spool.get("remainingG") or 0) if dist is not None else 0.0,
+            color_tier(delta_e, family),
+            delta_e,
+            -float(spool.get("remainingG") or 0) if delta_e != math.inf else 0.0,
             spool_title(spool).lower(),
         )
 
@@ -971,19 +1133,23 @@ def acceptable_suggestions(
     suggested: dict,
     spools: list[dict],
     slot_materials: Optional[dict] = None,
+    by_family: Iterable[int] = (),
 ) -> dict:
     """{slot: spool id}: the suggestions one press may take together. Only a
     spool suggested for exactly one filament and feeding no other (one spool
     is never allocated twice), and only where taking it settles that
-    filament: enough or likely enough, the same material. Anything else stays
-    for the member to decide, one row at a time."""
+    filament: enough or likely enough, the same material. Never one of the
+    `by_family` slots, whose spool is another shade of the filament's color:
+    what is taken here is charged whatever the color, so a person looks at
+    that one by itself. Anything else stays for the member to decide, one row
+    at a time."""
     taken = {int(v) for v in assignments.values() if v not in (None, "")}
     counts: dict = {}
     for sid in suggested.values():
         counts[sid] = counts.get(sid, 0) + 1
     out = {}
     for slot, sid in suggested.items():
-        if counts[sid] != 1 or sid in taken:
+        if counts[sid] != 1 or sid in taken or slot in by_family:
             continue
         trial = dict(assignments)
         trial[str(slot)] = sid
@@ -1069,6 +1235,7 @@ def print_check(
     slot_info: Optional[dict] = None,
     suggested: Optional[dict] = None,
     acceptable: Optional[dict] = None,
+    tied: Iterable[int] = (),
     loaded_labels: Optional[dict] = None,
     printer_name: Optional[str] = None,
     linked: bool = True,
@@ -1083,7 +1250,8 @@ def print_check(
     Controller's; `verdicts` the current slice's (check_slots, with sources);
     `slot_info` {slot: {name, color, material}}; `suggested` {slot: spool id}
     (color matches, never assigned); `acceptable` the subset one press may
-    take (acceptable_suggestions); `loaded_labels` {slot: "Tool 2"} for
+    take (acceptable_suggestions); `tied` the slots whose color fits more than
+    one product, so none is suggested; `loaded_labels` {slot: "Tool 2"} for
     filaments on the printer's loaded spool; `offline_age_s` how old the
     spool amounts are when Spoolroom could not be reached, else None;
     `shelf_unreadable` says it was reached, and its spools couldn't be read;
@@ -1167,6 +1335,7 @@ def print_check(
                 {"spoolId": sug_id, "title": spool_title(sug), "amount": amount_view(sug), "label": SUGGESTED_LABEL}
                 if sug is not None else None
             ),
+            "tied": v.spool_id is None and v.slot in tied,
         })
     flagged.sort(key=lambda item: (item[0], item[1]))
     total_g = round(sum(v.grams for v in verdicts), 2)
@@ -2027,7 +2196,7 @@ class Shelf:
         self.by_id = {int(s["id"]): s for s in spools if "id" in s}
         self._now: dict = {}
         self._before: dict = {}
-        self._labs: Optional[dict] = None
+        self._colors: Optional[dict] = None
 
     def _once(self, key: tuple, work: Callable) -> Any:
         if key not in self._now:
@@ -2047,31 +2216,28 @@ class Shelf:
         spool = self.by_id.get(spool_id)
         return spool_title(spool) if spool is not None else None
 
-    def _distances(self, color: str) -> dict:
-        """{spool color: its distance from `color`}, each color once."""
-        if self._labs is None:
-            self._labs = {c: hex_to_lab(c) for c in {str(spool_color(s) or "") for s in self.spools}}
-        lab = hex_to_lab(color)
-        return {
-            c: ciede2000(lab, other) if lab is not None and other is not None else None
-            for c, other in self._labs.items()
-        }
+    def _comparisons(self, color: str) -> dict:
+        """{color_key: how it compares with `color`}, each key once."""
+        if self._colors is None:
+            self._colors = {key: read_color(*key) for key in {color_key(s) for s in self.spools}}
+        asked = read_color(color)
+        return {key: compare_read(asked, roll) for key, roll in self._colors.items()}
 
-    def _distance(self, color: Any, other: Any) -> Optional[float]:
+    def _compare(self, color: Any, spool: dict) -> tuple[float, Optional[str]]:
         color = str(color or "")
-        return self._once(("distances", color), lambda: self._distances(color))[str(other or "")]
+        return self._once(("compared", color), lambda: self._comparisons(color))[color_key(spool)]
 
-    def suggest(self, color: Any, material: Any) -> Optional[int]:
+    def suggest(self, color: Any, material: Any) -> Suggestion:
         return self._once(
-            ("suggest", str(color or ""), material_family(material)),
-            lambda: suggest_spool(color, material, self.spools, self._distance),
+            ("suggest", str(color or ""), material_family(material), material_key(material)),
+            lambda: suggest_spool(color, material, self.spools, self._compare),
         )
 
     def order(self, material: Any, color: Any, in_printer: Any) -> list[tuple[str, list[int]]]:
         """order_spools for this shelf. The ranking is asked for every time so
         that it is kept: a spool loaded or taken out then only regroups it."""
         ranked = self._once(
-            ("ranked", str(color or "")), lambda: rank_spools(self.spools, color, self._distance)
+            ("ranked", str(color or "")), lambda: rank_spools(self.spools, color, self._compare)
         )
         loaded = frozenset(int(i) for i in in_printer)
         return self._once(
@@ -2124,11 +2290,6 @@ class Shelf:
 # ---------------------------------------------------------------------------
 # Set loaded filament: the member's picks as a printer's loaded spools
 # ---------------------------------------------------------------------------
-
-# A pick lands on a physical slot by color only when it is the clear nearest:
-# no other slot or pick within this much of it (the app's
-# COLOR_MATCH_AMBIGUITY_DELTA_E).
-LOADOUT_AMBIGUITY_DELTA_E = 3.0
 
 MID_PRINT_NOTE = "The print running now keeps its current spools; this applies from the next print."
 
@@ -2306,7 +2467,10 @@ def prefill_loadout(physical: list[dict], picks: dict, spools: list[dict]) -> di
     - by color: the slot reports a roll whose color is within the app's
       "similar" band (CIEDE2000, delta E 12) of the picked spool's, of the
       same material family when both are known, and nothing else is as near
-      (within LOADOUT_AMBIGUITY_DELTA_E);
+      (within COLOR_MATCH_AMBIGUITY_DELTA_E). Never by the color family alone:
+      the question here is which slot holds the roll, a printer with two blues
+      loaded has two, and a slot saved from this form is charged from then on
+      whatever its color;
     - or on a printer with one slot and one pick, when that slot reports no
       color (nothing to remap, nothing to contradict it).
 
@@ -2351,7 +2515,7 @@ def prefill_loadout(physical: list[dict], picks: dict, spools: list[dict]) -> di
             if (d, s2, p2) != (dist, slot_name, sid)
             and (s2 == slot_name or p2 == sid)
             and s2 not in used_slots and p2 not in used_picks
-            and d - dist < LOADOUT_AMBIGUITY_DELTA_E
+            and d - dist < COLOR_MATCH_AMBIGUITY_DELTA_E
         ]
         if rivals:
             # Two rolls of near one color, or two picks near one roll: the
@@ -2559,10 +2723,36 @@ def _is_spool(row: Any) -> bool:
         return False
 
 
+def same_origin(a: str, b: str) -> bool:
+    """Whether two addresses are the same site: scheme, host and port. One that
+    carries a name or password is no site: Python takes them for the host."""
+    def origin(url: str) -> tuple:
+        parts = urllib.parse.urlsplit(url)
+        usual = {"https": 443, "http": 80}.get(parts.scheme)
+        if usual is None or not parts.hostname or "@" in parts.netloc:
+            raise ValueError("not a site")
+        return parts.scheme, parts.hostname, usual if parts.port is None else parts.port
+
+    try:
+        return origin(a) == origin(b)
+    except ValueError:  # also a port that is no number
+        return False
+
+
+class _SameSiteRedirects(urllib.request.HTTPRedirectHandler):
+    """Python sends the key along to wherever a redirect points. This follows
+    one within Spoolroom only; any other is the error status it came with."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+        if not same_origin(req.full_url, newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class SpoolroomClient:
     def __init__(self, base_url: str = BASE_URL, opener: Optional[Callable] = None):
         self.base_url = base_url
-        self._open = opener or urllib.request.urlopen
+        self._open = opener or urllib.request.build_opener(_SameSiteRedirects).open
 
     def _request(self, method: str, path: str, token: Optional[str] = None, body: Any = None) -> Any:
         headers = {
@@ -3156,6 +3346,11 @@ class Controller:
 
     def connect(self, code: str) -> None:
         with self._lock:
+            # A code works once, so a second Enter would be refused over the
+            # connection the first one made. The form is only there without a
+            # connection: with one, the page hasn't heard that it worked.
+            if self.busy or self.state.token:
+                return
             self.busy = True
             self.message = None
         try:
@@ -3171,16 +3366,19 @@ class Controller:
                 self.state.label = _text_or_none(answer.get("label"))
                 self.state.expires_at = _text_or_none(answer.get("expiresAt"))
                 self._save(credential=True)
-            self.refresh_spools()
-            with self._lock:
-                if self.save_failed and self.state.token == token:
-                    self.message = SAVE_FAILED_MESSAGE
         except SpoolroomError as err:
             with self._lock:
                 self.message = str(err)
+            return
         finally:
+            # Not held through the shelf read: a disconnect meanwhile leaves
+            # that read behind, and the next code must not wait for it.
             with self._lock:
                 self.busy = False
+        self.refresh_spools()
+        with self._lock:
+            if self.save_failed and self.state.token == token:
+                self.message = SAVE_FAILED_MESSAGE
 
     def _invalidate(self) -> None:
         """What the printer has loaded no longer applies: forget it until a
@@ -3392,7 +3590,9 @@ class Controller:
                             self.state.token = None
                             self._save(credential=True)
                             self.connection_lost = "expired"
-                            self.message = "Spoolroom no longer accepts this connection. Connect again."
+                            self.offline = False  # it answered
+                            # Both pages say so from `connection`.
+                            self.message = None
                 elif self.state.token == token and self._is_newest("spools", read):
                     self.offline = True
                     self.shelf_unreadable = err.code in SPOOLS_UNREADABLE_CODES
@@ -3785,7 +3985,8 @@ class Controller:
         """The suggestions "Use N suggested spools" would take. Lock held."""
         assignments, suggested = self.assignments(), self._used_suggestions()
         spools = self.shelf().held([*assignments.values(), *suggested.values()])
-        return acceptable_suggestions(self.usage, assignments, suggested, spools, self._materials())
+        by_family = self._slots_by("family")
+        return acceptable_suggestions(self.usage, assignments, suggested, spools, self._materials(), by_family)
 
     def _used_suggestions(self) -> dict:
         """Suggestions for the filaments this slice uses. Lock held."""
@@ -3826,20 +4027,24 @@ class Controller:
             chosen.setdefault(str(slot), hit["spoolId"])
         return chosen
 
+    def _color_says(self) -> dict:
+        """{slot: Suggestion} for filaments with no spool. Lock held."""
+        chosen = self.assignments()
+        slots = {int(info.get("slot", 0)): info for info in self.slot_info}
+        return {
+            slot: self.shelf().suggest(info.get("color"), info.get("material"))
+            for slot, info in slots.items() if str(slot) not in chosen
+        }
+
+    def _slots_by(self, basis: str) -> set:
+        """The filaments whose Suggestion rests on `basis`. Lock held."""
+        return {slot for slot, said in self._color_says().items() if said.basis == basis}
+
     def suggestions(self) -> dict:
         """{slot: spool id} for filaments with no spool: the roll the color and
         material suggest (suggest_spool), offered for the member to accept.
         Lock held."""
-        chosen = self.assignments()
-        out = {}
-        for info in self.slot_info:
-            slot = int(info.get("slot", 0))
-            if str(slot) in chosen:
-                continue
-            guess = self.shelf().suggest(info.get("color"), info.get("material"))
-            if guess is not None:
-                out[slot] = guess
-        return out
+        return {slot: said.spool_id for slot, said in self._color_says().items() if said.spool_id is not None}
 
     def source(self, slot: int, spool_id: Optional[int]) -> Optional[str]:
         """Where a slot's spool came from: "chosen" (the member picked it for
@@ -4119,6 +4324,7 @@ class Controller:
                 slot_info=info_by_slot,
                 suggested=suggested,
                 acceptable=self._acceptable(),
+                tied=self._slots_by("tied"),
                 loaded_labels={slot: hit.get("label") for slot, hit in self.loaded.items()},
                 printer_name=printer_name,
                 linked=printer_id is not None or not self.sr_printers,
@@ -4716,7 +4922,7 @@ function rows(){
     }else{
       h+='<div class="sr-roll">'+swatch(40,"",null,true)+'<div><span class="t">'+(r.status==="unknown"?'Spool not read yet':'No spool chosen')+'</span>'+(r.status==="unknown"?'':'<span class="sr-sub">Spoolroom asks after the print</span>')+'</div></div>'+
         (s?'<div class="sr-roll">'+filmOf(s.spoolId)+'<div><span class="sr-sub">'+esc(s.label)+'</span><span class="t">'+esc(s.title)+'</span><span class="sr-sub">'+esc(leftText(s.amount))+' · not chosen until you use it</span></div></div>'
-          :'<div class="sr-sub">'+(S.spoolsAt==null?"Your spools aren't loaded yet.":'Nothing on your shelf of this material in a similar color.')+'</div>');
+          :'<div class="sr-sub">'+(S.spoolsAt==null?"Your spools aren't loaded yet.":r.tied?'More than one of your spools could be this color. Choose the one you are using.':'Nothing on your shelf of this material in a similar color.')+'</div>');
     }
     h+='<div class="sr-end"><span class="sr-v '+cls+'">'+esc(r.verdict)+'</span>';
     if(I&&(I.action.kind==="confirm"||I.action.kind==="use"))h+='<button class="sr-btn sr-btn--ghost" data-accept="'+r.slot+'" data-spool="'+I.action.spoolId+'" data-k="act-'+r.slot+'">'+esc(I.action.label)+'</button>';
@@ -4852,7 +5058,7 @@ function connect(){
     '<ol><li>In Spoolroom on the web, open <strong>Settings → Printers &amp; connections → OrcaSlicer</strong>.</li><li>Choose <strong>Connect OrcaSlicer</strong> and type the code here.</li></ol>'+
     '<div class="sr-code"><input class="sr-input" data-k="code" maxlength="9" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Connection code" value="'+esc(ui.code||"")+'"><button class="sr-btn sr-btn--primary" id="connect" data-k="connect"'+(S.busy?' disabled':'')+'>'+(S.busy?'Connecting…':'Connect')+'</button></div>'+
     (S.pairingConflict&&!again?'<p class="sr-note">Older copies of the Spoolroom plugin on this computer were connected separately, maybe to different workspaces, so this one didn\'t choose between them. Make a code in the workspace you want and type it here. Then keep one Spoolroom: delete the others in OrcaSlicer\'s Plugins window.</p>':'')+
-    (S.message&&!again?'<p class="sr-note" role="status">'+esc(S.message)+'</p>':'')+
+    (S.message?'<p class="sr-note" role="status">'+esc(S.message)+'</p>':'')+
     '<p class="sr-fine">The plugin never changes how much is on a spool and never controls a printer. The spools you choose here are counted when the print finishes.</p></div>';
 }
 function render(force){
@@ -4888,6 +5094,8 @@ function render(force){
   if(ui.scroll!=null){el=document.getElementById("row-"+ui.scroll);ui.scroll=null;if(el){el.scrollIntoView({block:"center"});var b=el.querySelector("[data-k^=act-],[data-k^=pick-]");(b||el).focus()}}
   else if(f){el=byKey(a,f);if(el){el.focus({preventScroll:true});if(sel){try{el.setSelectionRange(sel[0],sel[1])}catch(e){}}}}
 }
+// A code works once: busy from the first press, not from the next state.
+function join(){var c=(ui.code||"").trim();if(!c||S.busy)return;S.busy=true;send({type:"connect",code:c});render()}
 function go(view){ui.view=view;ui.confirm=null;if(view!=="shelf")ui.pick=null;if(view!=="check")ui.mark=null;render()}
 // A confirm opens on its way back, and closing it returns to its button.
 function sure(what){if(what==="off")ui.leaving=0;ui.to=what?"keep":ui.confirm==="presets"?"premove":"off";ui.confirm=what||null;render()}
@@ -4904,7 +5112,7 @@ document.addEventListener("click",function(e){
   else if(d.mat!=null){ui.mat=d.mat;render()}
   else if(d.confirm!=null)sure(d.confirm)
   else if(d.msg)send({type:d.msg})
-  else if(t.id==="connect"){var code=(ui.code||"").trim();if(code)send({type:"connect",code:code})}
+  else if(t.id==="connect")join();
   // The question closes at once and a line takes the keyboard, so a second
   // press or a held Enter finds no button. Setup stays until the answer.
   else if(t.id==="forget"){send({type:t.id});ui.confirm=null;ui.leaving=1;waited=0;ui.to="leaving";render()}
@@ -4922,7 +5130,7 @@ document.addEventListener("keydown",function(e){var d=e.target.dataset||{};
   if(e.target.getAttribute&&e.target.getAttribute("role")==="tab"){
     var i=VIEWS.indexOf(ui.view),n={ArrowRight:i+1,ArrowLeft:i+2,Home:0,End:2}[e.key];
     if(n!=null){e.preventDefault();var to=VIEWS[n%3];if(to==="check"&&ui.pick!=null){ui.mark=ui.pick;ui.markWhy="review"}go(to);var t=byKey(document,"tab-"+to);if(t)t.focus();return}}
-  if(e.key==="Enter"&&d.k==="code"){var c=(ui.code||"").trim();if(c)send({type:"connect",code:c})}
+  if(e.key==="Enter"&&d.k==="code")join();
   else if(e.key==="Escape"&&ui.view==="setup"&&ui.confirm)sure(null);
   else if(e.key==="Escape"&&ui.view==="shelf"&&ui.pick!=null){ui.mark=ui.pick;ui.markWhy="review";ui.scroll=ui.pick;go("check")}});
 orca.onMessage(function(d){if(d&&d.type==="state"){if(!fill(d)){send({type:"poll"});return}
