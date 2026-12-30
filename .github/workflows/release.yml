@@ -1,0 +1,91 @@
+# Publishing a GitHub release puts the same plugin file in three places: the
+# release's downloads, and a new version on Orca Cloud.
+#
+# Orca Cloud trusts this repository by GitHub's own short-lived identity token
+# (https://cloud.orcaslicer.com/wiki/#publish-from-github). There is no secret
+# here, and nothing to rotate. To stop it: Edit plugin, GitHub publishing,
+# Disconnect.
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  files:
+    name: Check and attach the files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The tag, the plugin and the checksum agree
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^# version = "\(.*\)"$/\1/p' spoolroom_any.py | head -n 1)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The release is tagged $GITHUB_REF_NAME, but spoolroom_any.py is $version."
+            exit 1
+          fi
+          grep -qxF "PLUGIN_VERSION = \"$version\"" spoolroom_any.py
+          sha256sum --check --strict SHA256SUMS
+          python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' spoolroom_any.py
+
+      - name: Attach the plugin and its checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" spoolroom_any.py SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
+
+  orca-cloud:
+    name: Publish to Orca Cloud
+    needs: files
+    # Orca Cloud takes no prereleases from here, and 0.23.3 was uploaded by hand.
+    if: ${{ !github.event.release.prerelease && github.event.release.tag_name != 'v0.23.3' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PUBLISH_URL: https://api.orcaslicer.com/api/v1/plugin-publish/plugins/444904ff-0c90-48c6-b292-a4673fabd09e/releases
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Send the new version
+        run: |
+          set -euo pipefail
+          # The notes above "**Install" are what changed. The rest is about
+          # downloading from GitHub, which Orca Cloud's readers don't do.
+          jq -c --arg version "${GITHUB_REF_NAME#v}" '
+            (.release.body // "" | gsub("\r"; "") | split("\n**Install")[0]
+              | gsub("^\\s+|\\s+$"; "") | .[0:4000]) as $changelog
+            | {version: $version}
+              + (if $changelog == "" then {} else {changelog: $changelog} end)
+          ' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/metadata.json"
+          oidc_token="$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -r .value)"
+          echo "::add-mask::$oidc_token"
+          status="$(curl -sS -o "$RUNNER_TEMP/response.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $oidc_token" \
+            --form-string "metadata=$(cat "$RUNNER_TEMP/metadata.json")" \
+            -F "files=@spoolroom_any.py" \
+            "$PUBLISH_URL")"
+          # This log is public: print only the reason or the version.
+          if [ "$status" != "201" ]; then
+            echo "::error::Orca Cloud answered HTTP $status."
+            jq -c '.error // "no reason given"' "$RUNNER_TEMP/response.json" >&2 || true
+            exit 1
+          fi
+          jq -c '{version}' "$RUNNER_TEMP/response.json"
