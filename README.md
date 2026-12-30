@@ -1,6 +1,6 @@
 # Spoolroom for OrcaSlicer
 
-Version 0.23.2. A plugin that connects OrcaSlicer 2.5 or later to your
+Version 0.23.3. A plugin that connects OrcaSlicer 2.5 or later to your
 [Spoolroom](https://spoolroom.app) account. It adds a Spoolroom tab that lists
 your spools and, after every slice, says for each filament whether the spool
 chosen for it has enough left. You choose the spool for each filament in
