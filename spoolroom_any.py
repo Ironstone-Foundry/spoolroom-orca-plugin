@@ -6,7 +6,7 @@
 # name = "Spoolroom"
 # description = "Your Spoolroom spools in OrcaSlicer: after every slice, see whether each filament's spool has enough left."
 # author = "Ironstone Foundry"
-# version = "0.23.2"
+# version = "0.23.3"
 # ///
 """Spoolroom for OrcaSlicer 2.5.
 
@@ -54,7 +54,7 @@ import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 
-PLUGIN_VERSION = "0.23.2"
+PLUGIN_VERSION = "0.23.3"
 BASE_URL = os.environ.get("SPOOLROOM_URL", "https://spoolroom.app").rstrip("/")
 STATE_FILE = "spoolroom.json"
 HTTP_TIMEOUT_S = 15
@@ -2970,8 +2970,9 @@ def write_state_file(folder: Optional[str], payload: dict) -> bool:
     tmp = f"{path}.{os.getpid()}-{threading.get_ident()}.tmp"
     try:
         os.makedirs(folder, exist_ok=True)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        # By path, never os.fdopen(fd): OrcaSlicer checks every open by its
+        # path, and refuses one that names only a number off its UI thread.
+        with open(tmp, "w", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as handle:
             json.dump(payload, handle)
             handle.flush()
             os.fsync(handle.fileno())
